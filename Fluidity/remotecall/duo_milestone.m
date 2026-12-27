@@ -27,6 +27,7 @@ static const uint64_t kDuoUserVAMask = 0x7fffffffffULL;
 enum {
     RCASTGuard = 0x1000,
     RCOSReasonGuard = 23,
+    RCExceptionGuardType = 12,
     RCThreadInMachException = 0x8000,
     RCArmMachineThreadDisableUserJOP = 0x1,
     RCArmThreadState64NoPtrauth = 0x1,
@@ -2937,7 +2938,7 @@ static BOOL RCRunDuoRemoteCall(const RCDuoAnimSpeedOptions *animOptions,
             deliverGuardWord |= (uint64_t)TASK_EXC_GUARD_MP_DELIVER <<
                 guardShift;
         }
-        machInfo = ((uint64_t)RC_EXC_GUARD_TYPE << 32) |
+        machInfo = ((uint64_t)RCExceptionGuardType << 32) |
             (uint64_t)RCOSReasonGuard;
         guardCode = ((uint64_t)GUARD_TYPE_MACH_PORT << 61) |
             (UINT64_C(0x00100000) << 32) | UINT64_C(0x4141);
