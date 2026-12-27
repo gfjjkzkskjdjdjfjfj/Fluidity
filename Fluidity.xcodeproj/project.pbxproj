@@ -370,8 +370,8 @@
 					"-lcompression",
 					"-lz",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.romashkatea.Fluidity;
-				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = com.romashkatea.SpringBoardDumper;
+				PRODUCT_NAME = SpringBoardDumper;
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SUPPORTED_PLATFORMS = iphoneos;
 				SUPPORTS_MACCATALYST = NO;
@@ -405,8 +405,8 @@
 					"-lcompression",
 					"-lz",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.romashkatea.Fluidity;
-				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = com.romashkatea.SpringBoardDumper;
+				PRODUCT_NAME = SpringBoardDumper;
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SUPPORTED_PLATFORMS = iphoneos;
 				SUPPORTS_MACCATALYST = NO;

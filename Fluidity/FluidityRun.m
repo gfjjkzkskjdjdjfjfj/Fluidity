@@ -116,3 +116,81 @@ void FluidityApplyAnimationSpeed(BOOL enabled, double openSpeed,
         report(passed ? FluidityPhaseDone : FluidityPhaseFailed);
     });
 }
+
+BOOL SpringBoardDumperIsSupportedDevice(void)
+{
+    return krw_duo_remotecall_milestone_is_supported() != NO;
+}
+
+void SpringBoardDumperRun(void (^logLine)(NSString *line),
+                          void (^phase)(NSInteger phase))
+{
+    void (^log)(NSString *) = [logLine copy];
+    void (^report)(NSInteger) = [phase copy];
+    RCDuoWorkerIOPrepareLocalToken();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (!SpringBoardDumperIsSupportedDevice()) {
+            if (log) log(@"unsupported device or build");
+            if (report) report(6);
+            return;
+        }
+        if (log) log(@"[Dumper] initializing Terminus KRW…");
+        if (report) report(1);
+        int status = krw_init(^(NSString *line) {
+            if (log) log(line);
+            if ([line containsString:@"KASLR RESOLVED"] ||
+                [line containsString:@"KASLR CACHE HIT"]) {
+                if (report) report(2);
+            }
+        });
+        if (status != KRWStatusOK) {
+            NSString *detail = krw_last_error() ?: @"unknown error";
+            if (log) log([NSString stringWithFormat:
+                @"[Dumper] krw_init failed: %@", detail]);
+            if (report) report(6);
+            return;
+        }
+        KRWInfo info = krw_info();
+        if (log) log([NSString stringWithFormat:
+            @"[Dumper] krw ready slide=%#llx base=%#llx capabilities=%#llx",
+            info.kernelSlide, info.kernelBase, info.capabilities]);
+
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            RCDuoWorkerIOServer();
+        });
+
+        RCDuoWorkerIO io = {.fd = -1};
+        NSError *error = nil;
+        BOOL connected = RCDuoWorkerIOConnect(&io, NULL, &error);
+        BOOL attached = connected && krw_duo_attach_worker_io(&io, &error);
+        BOOL passed = NO;
+        if (attached) {
+            if (report) report(4);
+            passed = krw_duo_dump_springboard_settings(
+                ^(NSInteger stage) {
+                    ReportRemoteCallStage(report, stage);
+                }, ^(NSString *line) {
+                    if (log) log(line);
+                }, &error);
+        } else if (!error) {
+            error = [NSError errorWithDomain:@"SpringBoardDumper"
+                                        code:1
+                                    userInfo:@{NSLocalizedDescriptionKey:
+                                        @"worker connection failed"}];
+        }
+        if (attached) krw_duo_detach_worker_io();
+        if (io.fd >= 0 && !krw_duo_worker_io_quarantined()) {
+            RCDuoWorkerIOQuiesce(&io, NULL);
+            RCDuoWorkerIOClose(&io);
+        }
+        if (passed) {
+            if (log) log(@"[Dumper] PASS: SpringBoard settings dump completed.");
+            if (report) report(5);
+        } else {
+            NSString *detail = error.localizedDescription ?: @"unknown error";
+            if (log) log([NSString stringWithFormat:
+                @"[Dumper] FAIL: %@", detail]);
+            if (report) report(6);
+        }
+    });
+}

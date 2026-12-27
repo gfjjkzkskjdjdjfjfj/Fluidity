@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 
+NS_ASSUME_NONNULL_BEGIN
+
 // UI phases reported to SwiftUI. Keep in sync with ContentView.swift.
 typedef NS_ENUM(NSInteger, FluidityPhase) {
     FluidityPhaseIdle = 0,
@@ -24,3 +26,10 @@ BOOL FluidityIsSupportedDevice(void);
 void FluidityApplyAnimationSpeed(BOOL enabled, double openSpeed,
                                  double closeSpeed, BOOL syncHome,
                                  void (^phase)(FluidityPhase phase));
+
+/// Separate read-only SpringBoard settings dumper application entrypoints.
+BOOL SpringBoardDumperIsSupportedDevice(void);
+void SpringBoardDumperRun(void (^logLine)(NSString *line),
+                          void (^phase)(NSInteger phase));
+
+NS_ASSUME_NONNULL_END

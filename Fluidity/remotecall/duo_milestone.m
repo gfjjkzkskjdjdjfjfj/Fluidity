@@ -8,6 +8,8 @@
 #import <mach/mach_port.h>
 #import <mach/task_info.h>
 #import <mach-o/dyld.h>
+#import <mach-o/getsect.h>
+#import <mach-o/loader.h>
 #import <objc/runtime.h>
 #import <pthread.h>
 #import <stdarg.h>
@@ -2103,6 +2105,11 @@ typedef struct {
     BOOL syncHome;
 } RCDuoAnimSpeedOptions;
 
+typedef NS_ENUM(NSInteger, RCDuoRemoteAction) {
+    RCDuoRemoteActionAnimation = 0,
+    RCDuoRemoteActionDumpSpringBoardSettings = 1,
+};
+
 static double RCDuoClampAnimSpeed(double value) {
     if (value != value || value <= 0.0) return 1.0;
     if (value < 0.15) return 0.15;
@@ -2146,13 +2153,14 @@ static BOOL RCDuoTranslateSharedCacheAddress(
     return YES;
 }
 
-static BOOL RCDuoRemoteDispatch(
+static BOOL RCDuoRemoteDispatchState(
     RCDuoPACSigner *signer, uint64_t targetThread,
     uint64_t targetOriginalOptions, mach_port_t exceptionPort,
     RCDuoExceptionMessage *pending, BOOL *pendingActive,
     uint64_t function, const uint64_t *arguments, NSUInteger argumentCount,
     const uint64_t *calleeSavedData, NSUInteger calleeSavedCount,
-    uint64_t *result, krw_log_block_t logger, NSError **error,
+    uint64_t *result, RCDuoThreadState *stateOut, BOOL quiet,
+    krw_log_block_t logger, NSError **error,
     NSString *label) {
     if (!*pendingActive || !function || argumentCount > 8 ||
         calleeSavedCount > 10) {
@@ -2215,12 +2223,15 @@ static BOOL RCDuoRemoteDispatch(
                          error, label)) return NO;
     *pending = next;
     *pendingActive = YES;
+    if (stateOut) *stateOut = next.state;
     BOOL valid = RCExceptionIsReturnTrap(&next);
-    RCLog(logger,
-        @"RC DUO CALL call=%@ mode=%@ function=0x%016llx return=0x%016llx exception=%u code1=0x%016llx valid=%d",
-        label, noPtrauth ? @"no-ptrauth" : @"signed",
-        targetFunction, next.state.x[0], next.exception,
-        next.codeCount >= 2 ? next.code[1] : 0, valid);
+    if (!quiet) {
+        RCLog(logger,
+            @"RC DUO CALL call=%@ mode=%@ function=0x%016llx return=0x%016llx exception=%u code1=0x%016llx valid=%d",
+            label, noPtrauth ? @"no-ptrauth" : @"signed",
+            targetFunction, next.state.x[0], next.exception,
+            next.codeCount >= 2 ? next.code[1] : 0, valid);
+    }
     if (!valid) {
         RCLog(logger,
             @"RC DUO INVALID_DETAIL call=%@ pc=0x%016llx lr=0x%016llx sp=0x%016llx x1=0x%016llx x2=0x%016llx x16=0x%016llx x17=0x%016llx flags=0x%x",
@@ -2233,6 +2244,21 @@ static BOOL RCDuoRemoteDispatch(
     }
     if (result) *result = next.state.x[0];
     return YES;
+}
+
+static BOOL RCDuoRemoteDispatch(
+    RCDuoPACSigner *signer, uint64_t targetThread,
+    uint64_t targetOriginalOptions, mach_port_t exceptionPort,
+    RCDuoExceptionMessage *pending, BOOL *pendingActive,
+    uint64_t function, const uint64_t *arguments, NSUInteger argumentCount,
+    const uint64_t *calleeSavedData, NSUInteger calleeSavedCount,
+    uint64_t *result, krw_log_block_t logger, NSError **error,
+    NSString *label) {
+    return RCDuoRemoteDispatchState(
+        signer, targetThread, targetOriginalOptions, exceptionPort,
+        pending, pendingActive, function, arguments, argumentCount,
+        calleeSavedData, calleeSavedCount, result, NULL, NO, logger, error,
+        label);
 }
 
 static uint64_t RCDuoClass(RCDuoPACSigner *signer, const char *name) {
@@ -2598,6 +2624,753 @@ static BOOL RCDuoApplyAnimationSpeed(
     return YES;
 }
 
+
+// ---------------------------------------------------------------------------
+// Stage 4 / SpringBoard PTSettings dumper (read-only ObjC runtime walk)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    RCDuoPACSigner *signer;
+    uint64_t targetThread;
+    uint64_t targetOriginalOptions;
+    mach_port_t exceptionPort;
+    RCDuoExceptionMessage *pending;
+    BOOL *pendingActive;
+    krw_log_block_t logger;
+    NSError * __autoreleasing *error;
+
+    uint64_t objcGetClassFn;
+    uint64_t selRegisterNameFn;
+    uint64_t objcMsgSendFn;
+    uint64_t classCopyPropertyListFn;
+    uint64_t propertyGetNameFn;
+    uint64_t propertyGetAttributesFn;
+    uint64_t classGetSuperclassFn;
+    uint64_t classGetNameFn;
+    uint64_t objectGetClassFn;
+    uint64_t objectGetClassNameFn;
+    uint64_t strlenFn;
+    uint64_t mallocFn;
+    uint64_t freeFn;
+    uint64_t setjmpFn;
+
+    uint64_t readGadget;
+    int64_t readGadgetOffset;
+    uint64_t scratch;
+    uint64_t scratchNext;
+    uint64_t scratchEnd;
+    uint64_t countPtr;
+    uint64_t remoteStringClass;
+
+    NSMutableDictionary<NSString *, NSNumber *> * __unsafe_unretained selectorCache;
+    NSMutableDictionary<NSString *, NSNumber *> * __unsafe_unretained classCache;
+    NSMutableSet<NSString *> * __unsafe_unretained visitedObjects;
+} RCDuoDumpContext;
+
+static void RCDuoDumpLog(RCDuoDumpContext *ctx, NSString *format, ...) {
+    if (!ctx || !ctx->logger) return;
+    va_list args;
+    va_start(args, format);
+    NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    if (line) ctx->logger(line);
+}
+
+static BOOL RCDuoDumpHasError(RCDuoDumpContext *ctx) {
+    return ctx && ctx->error && *ctx->error != nil;
+}
+
+static BOOL RCDuoDumpFail(RCDuoDumpContext *ctx, NSInteger code,
+                          NSString *message) {
+    if (ctx && ctx->error && !*ctx->error) {
+        *ctx->error = RCError(code, message);
+    }
+    return NO;
+}
+
+static const uint8_t *RCDuoDumpSectionData(const struct mach_header_64 *mh,
+                                           const char *segment,
+                                           const char *section,
+                                           unsigned long *sizeOut) {
+    if (!mh || mh->magic != MH_MAGIC_64) return NULL;
+    unsigned long size = 0;
+    const uint8_t *data = getsectiondata(mh, segment, section, &size);
+    if (!data || size < 8) {
+        size = 0;
+        data = getsectiondata(mh, segment, section, &size);
+    }
+    if (sizeOut) *sizeOut = size;
+    return data;
+}
+
+static BOOL RCDuoDumpScanForReadGadget(RCDuoDumpContext *ctx,
+                                        NSError **error) {
+    // Prefer small runtime/system libraries, then scan the rest of the
+    // shared cache text. Gadget: ldr x0, [x0, #imm]; ret.
+    const char *preferred[] = {
+        "libobjc", "libsystem_kernel", "libsystem_c", "libsystem_platform",
+        "CoreFoundation", "Foundation"
+    };
+    uint32_t imageCount = _dyld_image_count();
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (uint32_t image = 0; image < imageCount; ++image) {
+            const char *name = _dyld_get_image_name(image);
+            if (!name || (!strstr(name, "/usr/lib/") &&
+                          !strstr(name, "/System/Library/"))) continue;
+            if (pass == 0) {
+                BOOL match = NO;
+                for (size_t p = 0; p < sizeof(preferred) / sizeof(preferred[0]);
+                     ++p) {
+                    if (strstr(name, preferred[p])) { match = YES; break; }
+                }
+                if (!match) continue;
+            }
+            const struct mach_header_64 *mh =
+                (const struct mach_header_64 *)_dyld_get_image_header(image);
+            if (!mh || mh->magic != MH_MAGIC_64) continue;
+            const char *segments[2] = {"__TEXT_EXEC", "__TEXT"};
+            for (unsigned s = 0; s < 2; ++s) {
+                unsigned long size = 0;
+                const uint8_t *data =
+                    RCDuoDumpSectionData(mh, segments[s], "__text", &size);
+                if (!data || size < 8) continue;
+                uint64_t base = (uint64_t)(uintptr_t)data;
+                for (unsigned long off = 0; off + 8 <= size; off += 4) {
+                    uint32_t w = 0;
+                    memcpy(&w, data + off, 4);
+                    uint32_t next = 0;
+                    memcpy(&next, data + off + 4, 4);
+                    if (next != 0xD65F03C0u) continue; // ret
+                    if ((w & 0xFFC003FFu) != 0xF9400000u) continue; // ldr x0,[x0,#imm]
+                    uint32_t imm12 = (w >> 10) & 0xfffU;
+                    uint64_t gadget = base + off;
+                    uint64_t target = 0;
+                    if (!RCDuoTranslateSharedCacheAddress(
+                            ctx->signer, gadget, YES, &target, NULL,
+                            @"read-gadget")) {
+                        continue;
+                    }
+                    ctx->readGadget = gadget;
+                    ctx->readGadgetOffset = (int64_t)imm12 * 8;
+                    RCLog(ctx->logger,
+                          @"[SB-DUMP] read gadget=0x%016llx offset=%lld image=%s",
+                          gadget, (long long)ctx->readGadgetOffset, name);
+                    return YES;
+                }
+            }
+        }
+    }
+    if (error && !*error) {
+        *error = RCError(210, @"shared-cache read gadget was not found");
+    }
+    return NO;
+}
+
+static uint64_t RCDuoDumpResolveSymbol(RCDuoDumpContext *ctx,
+                                       const char *name,
+                                       NSError **error) {
+    void *symbol = dlsym(RTLD_DEFAULT, name);
+    if (!symbol) {
+        if (error && !*error) {
+            *error = RCError(211, [NSString stringWithFormat:
+                @"required shared-cache symbol missing: %s", name]);
+        }
+        return 0;
+    }
+    uint64_t target = 0;
+    if (!RCDuoTranslateSharedCacheAddress(
+            ctx->signer, (uint64_t)(uintptr_t)symbol, YES, &target,
+            error, [NSString stringWithFormat:@"symbol:%s", name])) {
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)symbol;
+}
+
+static BOOL RCDuoDumpCall(RCDuoDumpContext *ctx, uint64_t localFunction,
+                          const uint64_t *arguments, NSUInteger argumentCount,
+                          uint64_t *result, RCDuoThreadState *stateOut,
+                          NSString *label) {
+    if (!ctx || RCDuoDumpHasError(ctx)) return NO;
+    uint64_t value = 0;
+    RCDuoThreadState state = {0};
+    if (!RCDuoRemoteDispatchState(
+            ctx->signer, ctx->targetThread, ctx->targetOriginalOptions,
+            ctx->exceptionPort, ctx->pending, ctx->pendingActive,
+            localFunction, arguments, argumentCount, NULL, 0,
+            &value, &state, YES, nil, ctx->error, label)) {
+        return NO;
+    }
+    if (result) *result = value;
+    if (stateOut) *stateOut = state;
+    return YES;
+}
+
+static uint64_t RCDuoDumpScratchAlloc(RCDuoDumpContext *ctx, size_t bytes) {
+    if (!bytes) bytes = 1;
+    size_t slots = (bytes + 79) / 80;
+    size_t total = slots * 80;
+    total = (total + 0x7f) & ~(size_t)0x7f;
+    if (!ctx->scratch || ctx->scratchNext + total > ctx->scratchEnd) {
+        RCDuoDumpFail(ctx, 212, @"target dump scratch buffer exhausted");
+        return 0;
+    }
+    uint64_t address = ctx->scratchNext;
+    ctx->scratchNext += total;
+    return address;
+}
+
+static uint64_t RCDuoDumpWriteCString(RCDuoDumpContext *ctx,
+                                       const char *string,
+                                       uint64_t *addressOut) {
+    if (!string) return 0;
+    size_t length = strlen(string) + 1;
+    uint64_t address = RCDuoDumpScratchAlloc(ctx, length);
+    if (!address) return 0;
+    if (!RCDuoWriteTargetBytes(
+            ctx->signer, ctx->targetThread, ctx->targetOriginalOptions,
+            ctx->exceptionPort, ctx->pending, ctx->pendingActive,
+            ctx->setjmpFn, address, string, length, nil, ctx->error,
+            @"dump-scratch-string")) {
+        return 0;
+    }
+    if (addressOut) *addressOut = address;
+    return address;
+}
+
+static uint64_t RCDuoDumpTargetSelector(RCDuoDumpContext *ctx,
+                                        const char *name,
+                                        uint64_t *selectorOut) {
+    if (!name || !selectorOut) return 0;
+    NSString *key = @(name);
+    NSNumber *cached = ctx->selectorCache[key];
+    if (cached) {
+        *selectorOut = cached.unsignedLongLongValue;
+        return *selectorOut;
+    }
+    uint64_t address = RCDuoDumpWriteCString(ctx, name, NULL);
+    if (!address) return 0;
+    uint64_t args[1] = {address};
+    uint64_t selector = 0;
+    if (!RCDuoDumpCall(ctx, ctx->selRegisterNameFn, args, 1, &selector, NULL,
+                       [NSString stringWithFormat:@"sel:%s", name])) {
+        return 0;
+    }
+    if (!selector) {
+        RCDuoDumpFail(ctx, 213, [NSString stringWithFormat:
+            @"selector registration failed: %s", name]);
+        return 0;
+    }
+    ctx->selectorCache[key] = @(selector);
+    *selectorOut = selector;
+    return selector;
+}
+
+static uint64_t RCDuoDumpTargetClass(RCDuoDumpContext *ctx, const char *name,
+                                     uint64_t *classOut) {
+    if (!name || !classOut) return 0;
+    NSString *key = @(name);
+    NSNumber *cached = ctx->classCache[key];
+    if (cached) {
+        *classOut = cached.unsignedLongLongValue;
+        return *classOut;
+    }
+    uint64_t address = RCDuoDumpWriteCString(ctx, name, NULL);
+    if (!address) return 0;
+    uint64_t args[1] = {address};
+    uint64_t cls = 0;
+    if (!RCDuoDumpCall(ctx, ctx->objcGetClassFn, args, 1, &cls, NULL,
+                       [NSString stringWithFormat:@"class:%s", name])) {
+        return 0;
+    }
+    if (!cls) {
+        RCDuoDumpFail(ctx, 214, [NSString stringWithFormat:
+            @"Objective-C class not found in SpringBoard: %s", name]);
+        return 0;
+    }
+    ctx->classCache[key] = @(cls);
+    *classOut = cls;
+    return cls;
+}
+
+static BOOL RCDuoDumpMessage(RCDuoDumpContext *ctx, uint64_t receiver,
+                             const char *selectorName,
+                             const uint64_t *extraArguments,
+                             NSUInteger extraCount, uint64_t *result,
+                             NSString *label) {
+    if (extraCount > 6) {
+        return RCDuoDumpFail(ctx, 215, @"objc_msgSend argument count overflow");
+    }
+    uint64_t selector = 0;
+    if (!RCDuoDumpTargetSelector(ctx, selectorName, &selector)) return NO;
+    uint64_t arguments[8] = {0};
+    arguments[0] = receiver;
+    arguments[1] = selector;
+    for (NSUInteger i = 0; i < extraCount; ++i) {
+        arguments[2 + i] = extraArguments[i];
+    }
+    return RCDuoDumpCall(ctx, ctx->objcMsgSendFn, arguments, 2 + extraCount,
+                         result, NULL, label);
+}
+
+static BOOL RCDuoDumpRead64(RCDuoDumpContext *ctx, uint64_t address,
+                            uint64_t *valueOut, NSString *label) {
+    if (!ctx->readGadget || !valueOut) {
+        return RCDuoDumpFail(ctx, 216, @"read gadget is unavailable");
+    }
+    uint64_t input = address - (uint64_t)ctx->readGadgetOffset;
+    uint64_t arguments[1] = {input};
+    RCDuoThreadState state = {0};
+    uint64_t result = 0;
+    if (!RCDuoDumpCall(ctx, ctx->readGadget, arguments, 1, &result, &state,
+                       label)) {
+        return NO;
+    }
+    *valueOut = state.x[0];
+    return YES;
+}
+
+static BOOL RCDuoDumpRead32(RCDuoDumpContext *ctx, uint64_t address,
+                            uint32_t *valueOut, NSString *label) {
+    uint64_t value = 0;
+    if (!RCDuoDumpRead64(ctx, address & ~7ULL, &value, label)) return NO;
+    uint32_t shifted = (uint32_t)(value >> ((address & 7ULL) * 8ULL));
+    if (valueOut) *valueOut = shifted;
+    return YES;
+}
+
+static NSString *RCDuoDumpReadCString(RCDuoDumpContext *ctx, uint64_t pointer,
+                                       size_t maxBytes, NSString *label) {
+    if (!pointer) return @"(null)";
+    uint64_t base = pointer & ~7ULL;
+    size_t skip = (size_t)(pointer & 7ULL);
+    NSMutableData *data = [NSMutableData dataWithCapacity:32];
+    size_t produced = 0;
+    BOOL finished = NO;
+    NSUInteger guard = 0;
+    while (!finished && produced < maxBytes && guard++ < maxBytes / 8 + 8) {
+        uint64_t word = 0;
+        if (!RCDuoDumpRead64(ctx, base, &word, label)) return nil;
+        uint8_t bytes[8];
+        memcpy(bytes, &word, sizeof(bytes));
+        size_t start = produced == 0 ? skip : 0;
+        for (size_t i = start; i < sizeof(bytes) && produced < maxBytes; ++i) {
+            uint8_t c = bytes[i];
+            if (c == 0) { finished = YES; break; }
+            [data appendBytes:&c length:1];
+            ++produced;
+        }
+        base += 8;
+    }
+    NSString *string = [[NSString alloc] initWithData:data
+                                             encoding:NSUTF8StringEncoding];
+    if (!string) {
+        string = [[NSString alloc] initWithData:data
+                                       encoding:NSISOLatin1StringEncoding];
+    }
+    return string ?: @"";
+}
+
+static NSString *RCDuoDumpParseTypeName(NSString *attributes) {
+    if (!attributes.length) return @"?";
+    const char *c = attributes.UTF8String;
+    if (!c) return @"?";
+    if (*c == 'T') ++c;
+    size_t length = strcspn(c, ",");
+    if (length == 0) return @"?";
+    if (c[0] == '@' && length >= 2 && c[1] == '"') {
+        const char *close = memchr(c + 2, '"', length - 2);
+        if (close) {
+            size_t n = (size_t)(close - (c + 2));
+            NSString *s = [[NSString alloc] initWithBytes:c + 2 length:n
+                                                  encoding:NSUTF8StringEncoding];
+            return s ?: @"id";
+        }
+        return @"id";
+    }
+    if (c[0] == '{') {
+        size_t n = strcspn(c, "=");
+        if (n > length) n = length;
+        return [[NSString alloc] initWithBytes:c length:n
+                                       encoding:NSUTF8StringEncoding] ?: @"struct";
+    }
+    switch (c[0]) {
+        case '@': return @"id";
+        case 'q': return @"long long";
+        case 'Q': return @"unsigned long long";
+        case 'd': return @"double";
+        case 'f': return @"float";
+        case 'B': return @"BOOL";
+        case 'i': return @"int";
+        case 'I': return @"unsigned int";
+        case 's': return @"short";
+        case 'S': return @"unsigned short";
+        case 'c': return @"char";
+        case 'C': return @"unsigned char";
+        case 'l': return @"long";
+        case 'L': return @"unsigned long";
+        case '^': return @"pointer";
+        case '*': return @"char *";
+        case ':': return @"SEL";
+        case '#': return @"Class";
+        default: {
+            NSString *raw = [[NSString alloc] initWithBytes:c length:length
+                                                    encoding:NSUTF8StringEncoding];
+            return raw ?: @"?";
+        }
+    }
+}
+
+static NSString *RCDuoDumpSanitize(NSString *text, size_t limit) {
+    if (!text) return @"<nil>";
+    NSMutableString *clean = [NSMutableString stringWithString:text];
+    [clean replaceOccurrencesOfString:@"\n" withString:@"\\n"
+                              options:0 range:NSMakeRange(0, clean.length)];
+    [clean replaceOccurrencesOfString:@"\r" withString:@"\\r"
+                              options:0 range:NSMakeRange(0, clean.length)];
+    [clean replaceOccurrencesOfString:@"\t" withString:@"\\t"
+                              options:0 range:NSMakeRange(0, clean.length)];
+    if (clean.length > limit) {
+        return [[clean substringToIndex:limit] stringByAppendingString:@"…"];
+    }
+    return clean;
+}
+
+static uint64_t RCDuoDumpNSStringFromTargetCString(RCDuoDumpContext *ctx,
+                                                    uint64_t cStringPointer,
+                                                    NSString *label) {
+    if (!cStringPointer) return 0;
+    uint64_t selector = 0;
+    if (!RCDuoDumpTargetSelector(ctx, "stringWithUTF8String:", &selector)) {
+        return 0;
+    }
+    uint64_t arguments[3] = {
+        ctx->remoteStringClass, selector, cStringPointer,
+    };
+    uint64_t result = 0;
+    if (!RCDuoDumpCall(ctx, ctx->objcMsgSendFn, arguments, 3, &result, NULL,
+                       label)) return 0;
+    return result;
+}
+
+static uint64_t RCDuoDumpValueForKeyPointer(RCDuoDumpContext *ctx,
+                                            uint64_t object,
+                                            uint64_t cStringPointer,
+                                            NSString *label) {
+    uint64_t key = RCDuoDumpNSStringFromTargetCString(ctx, cStringPointer,
+                                                       label);
+    if (!key) return 0;
+    uint64_t value = 0;
+    uint64_t extra[1] = {key};
+    if (!RCDuoDumpMessage(ctx, object, "valueForKey:", extra, 1, &value,
+                          label)) return 0;
+    return value;
+}
+
+static BOOL RCDuoDumpDescribeValue(RCDuoDumpContext *ctx, uint64_t value,
+                                   NSString *declaredType, NSString *label,
+                                   NSString **descriptionOut) {
+    if (!value) {
+        *descriptionOut = @"(nil)";
+        return YES;
+    }
+    if (declaredType.length &&
+        ([declaredType containsString:@"Settings"] ||
+         [declaredType containsString:@"Controller"])) {
+        *descriptionOut = [NSString stringWithFormat:@"<%@>", declaredType];
+        return YES;
+    }
+    uint64_t descriptionObject = 0;
+    if (!RCDuoDumpMessage(ctx, value, "description", NULL, 0,
+                          &descriptionObject, label) || !descriptionObject) {
+        *descriptionOut = [NSString stringWithFormat:@"<%@>", declaredType ?: @"object"];
+        return YES;
+    }
+    uint64_t utf8Pointer = 0;
+    if (!RCDuoDumpMessage(ctx, descriptionObject, "UTF8String", NULL, 0,
+                          &utf8Pointer, label) || !utf8Pointer) {
+        *descriptionOut = [NSString stringWithFormat:@"<%@>", declaredType ?: @"object"];
+        return YES;
+    }
+    NSString *text = RCDuoDumpReadCString(ctx, utf8Pointer, 260,
+                                           @"value-description");
+    if (!text) return NO;
+    *descriptionOut = RCDuoDumpSanitize(text, 220);
+    return YES;
+}
+
+static BOOL RCDuoDumpObject(RCDuoDumpContext *ctx, uint64_t object,
+                            NSString *label, int depth) {
+    if (!object) {
+        RCDuoDumpLog(ctx, @"[SB-DUMP] %@ = <nil>", label);
+        return YES;
+    }
+    NSString *pointerKey = [NSString stringWithFormat:@"%llx",
+                            (unsigned long long)object];
+    if ([ctx->visitedObjects containsObject:pointerKey]) {
+        RCDuoDumpLog(ctx, @"[SB-DUMP] %@ = 0x%016llx (already dumped)",
+                     label, object);
+        return YES;
+    }
+    [ctx->visitedObjects addObject:pointerKey];
+
+    uint64_t cls = 0;
+    uint64_t clsArgs[1] = {object};
+    if (!RCDuoDumpCall(ctx, ctx->objectGetClassFn, clsArgs, 1, &cls, NULL,
+                       @"object_getClass")) return NO;
+    if (!cls) {
+        RCDuoDumpLog(ctx, @"[SB-DUMP] %@ object=0x%016llx class=<nil>",
+                     label, object);
+        return YES;
+    }
+    RCDuoDumpLog(ctx, @"[SB-DUMP] === %@ object=0x%016llx ===", label, object);
+
+    for (int level = 0; cls && level < 8; ++level) {
+        uint64_t namePointer = 0;
+        uint64_t classArgs[1] = {cls};
+        if (!RCDuoDumpCall(ctx, ctx->classGetNameFn, classArgs, 1,
+                           &namePointer, NULL, @"class_getName")) return NO;
+        NSString *className = RCDuoDumpReadCString(ctx, namePointer, 128,
+                                                    @"class-name");
+        if (!className) return NO;
+        RCDuoDumpLog(ctx, @"[SB-DUMP] class[%d] %@ (0x%016llx) %@",
+                     level, className, cls,
+                     level == 0 ? @"" : @"(superclass)");
+
+        uint64_t array = 0;
+        uint64_t copyArgs[2] = {cls, ctx->countPtr};
+        if (!RCDuoDumpCall(ctx, ctx->classCopyPropertyListFn, copyArgs, 2,
+                           &array, NULL, [NSString stringWithFormat:
+                               @"class_copyPropertyList:%@", className])) {
+            return NO;
+        }
+        uint32_t count = 0;
+        if (!RCDuoDumpRead32(ctx, ctx->countPtr, &count,
+                             @"property-count")) return NO;
+        RCDuoDumpLog(ctx, @"[SB-DUMP]   property_count=%u", count);
+        uint32_t limit = count > 512 ? 512 : count;
+        for (uint32_t index = 0; index < limit; ++index) {
+            if (RCDuoDumpHasError(ctx)) return NO;
+            uint64_t property = 0;
+            if (!RCDuoDumpRead64(ctx, array + (uint64_t)index * 8,
+                                 &property, @"property-array-entry")) {
+                return NO;
+            }
+            if (!property) continue;
+            uint64_t propArgs[1] = {property};
+            uint64_t propNamePointer = 0;
+            if (!RCDuoDumpCall(ctx, ctx->propertyGetNameFn, propArgs, 1,
+                               &propNamePointer, NULL,
+                               @"property_getName")) return NO;
+            NSString *propertyName = RCDuoDumpReadCString(
+                ctx, propNamePointer, 96, @"property-name");
+            if (!propertyName) return NO;
+            uint64_t attributesPointer = 0;
+            if (!RCDuoDumpCall(ctx, ctx->propertyGetAttributesFn, propArgs, 1,
+                               &attributesPointer, NULL,
+                               @"property_getAttributes")) return NO;
+            NSString *attributes = RCDuoDumpReadCString(
+                ctx, attributesPointer, 128, @"property-attributes");
+            if (!attributes) return NO;
+            NSString *typeName = RCDuoDumpParseTypeName(attributes);
+            NSString *valueText = nil;
+            if (typeName.length &&
+                ([typeName containsString:@"Settings"] ||
+                 [typeName containsString:@"Controller"])) {
+                valueText = [NSString stringWithFormat:@"<%@>", typeName];
+            } else {
+                uint64_t value = RCDuoDumpValueForKeyPointer(
+                    ctx, object, propNamePointer,
+                    [NSString stringWithFormat:@"valueForKey:%@", propertyName]);
+                if (RCDuoDumpHasError(ctx)) return NO;
+                if (!RCDuoDumpDescribeValue(
+                        ctx, value, typeName, propertyName, &valueText)) {
+                    return NO;
+                }
+            }
+            RCDuoDumpLog(ctx,
+                @"[SB-DUMP]     %@ : %@ = %@  | attr=%@",
+                propertyName, typeName, valueText,
+                RCDuoDumpSanitize(attributes, 96));
+            if ((index + 1) % 25 == 0) {
+                RCDuoDumpLog(ctx,
+                    @"[SB-DUMP]     ... %@ %u/%u properties",
+                    className, index + 1, count);
+            }
+        }
+        if (array) {
+            uint64_t freeArgs[1] = {array};
+            (void)RCDuoDumpCall(ctx, ctx->freeFn, freeArgs, 1, NULL, NULL,
+                                @"free-property-list");
+        }
+        uint64_t nextClass = 0;
+        if (!RCDuoDumpCall(ctx, ctx->classGetSuperclassFn, classArgs, 1,
+                           &nextClass, NULL, @"class_getSuperclass")) {
+            return NO;
+        }
+        if (!nextClass) break;
+        uint64_t nextNamePointer = 0;
+        uint64_t nextArgs[1] = {nextClass};
+        if (RCDuoDumpCall(ctx, ctx->classGetNameFn, nextArgs, 1,
+                          &nextNamePointer, NULL, @"class_getName")) {
+            NSString *nextName = RCDuoDumpReadCString(
+                ctx, nextNamePointer, 128, @"superclass-name");
+            if (nextName && [nextName isEqualToString:@"NSObject"]) {
+                RCDuoDumpLog(ctx, @"[SB-DUMP] superclass NSObject reached");
+                break;
+            }
+        }
+        cls = nextClass;
+    }
+    return YES;
+}
+
+static BOOL RCDuoDumpSpringBoardSettings(
+    RCDuoPACSigner *signer, uint64_t targetThread,
+    uint64_t targetOriginalOptions, mach_port_t exceptionPort,
+    RCDuoExceptionMessage *pending, BOOL *pendingActive,
+    void (^progress)(NSInteger), krw_log_block_t logger, NSError **error) {
+    RCDuoDumpContext context = {0};
+    RCDuoDumpContext *ctx = &context;
+    ctx->signer = signer;
+    ctx->targetThread = targetThread;
+    ctx->targetOriginalOptions = targetOriginalOptions;
+    ctx->exceptionPort = exceptionPort;
+    ctx->pending = pending;
+    ctx->pendingActive = pendingActive;
+    ctx->logger = logger;
+    ctx->error = error;
+    NSMutableDictionary<NSString *, NSNumber *> *selectorCache =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *classCache =
+        [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *visited = [NSMutableSet set];
+    ctx->selectorCache = selectorCache;
+    ctx->classCache = classCache;
+    ctx->visitedObjects = visited;
+
+    dlopen("/System/Library/Frameworks/Foundation.framework/Foundation",
+           RTLD_NOW);
+    dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", RTLD_NOW);
+    dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
+
+    struct { const char *name; uint64_t *slot; } symbols[] = {
+        {"objc_getClass", &ctx->objcGetClassFn},
+        {"sel_registerName", &ctx->selRegisterNameFn},
+        {"objc_msgSend", &ctx->objcMsgSendFn},
+        {"class_copyPropertyList", &ctx->classCopyPropertyListFn},
+        {"property_getName", &ctx->propertyGetNameFn},
+        {"property_getAttributes", &ctx->propertyGetAttributesFn},
+        {"class_getSuperclass", &ctx->classGetSuperclassFn},
+        {"class_getName", &ctx->classGetNameFn},
+        {"object_getClass", &ctx->objectGetClassFn},
+        {"malloc", &ctx->mallocFn},
+        {"free", &ctx->freeFn},
+    };
+    for (size_t i = 0; i < sizeof(symbols) / sizeof(symbols[0]); ++i) {
+        uint64_t value = RCDuoDumpResolveSymbol(ctx, symbols[i].name, error);
+        if (!value) return NO;
+        *symbols[i].slot = value;
+    }
+    ctx->setjmpFn = RCDuoDumpResolveSymbol(ctx, "setjmp", NULL);
+    if (!ctx->setjmpFn) {
+        ctx->setjmpFn = RCDuoDumpResolveSymbol(ctx, "_setjmp", error);
+        if (!ctx->setjmpFn) return NO;
+    }
+    if (!RCDuoDumpScanForReadGadget(ctx, error)) return NO;
+
+    // Allocate target scratch and resolve mandatory classes.
+    uint64_t mallocArgs[1] = {0x8000};
+    if (!RCDuoDumpCall(ctx, ctx->mallocFn, mallocArgs, 1,
+                       &ctx->scratch, NULL, @"dump-malloc")) return NO;
+    if (!ctx->scratch) {
+        return RCDuoDumpFail(ctx, 217,
+            @"SpringBoard dump scratch allocation failed");
+    }
+    ctx->scratchNext = ctx->scratch;
+    ctx->scratchEnd = ctx->scratch + 0x8000;
+    ctx->countPtr = RCDuoDumpScratchAlloc(ctx, 8);
+    uint64_t stringClass = 0;
+    if (!RCDuoDumpTargetClass(ctx, "NSString", &stringClass)) return NO;
+    ctx->remoteStringClass = stringClass;
+    uint64_t sbControllerClass = 0;
+    if (!RCDuoDumpTargetClass(ctx, "SBPrototypeController",
+                              &sbControllerClass)) return NO;
+    RCDuoDumpLog(ctx,
+        @"[SB-DUMP] scratch=0x%016llx class SBPrototypeController=0x%016llx NSString=0x%016llx",
+        ctx->scratch, sbControllerClass, stringClass);
+
+    uint64_t shared = 0;
+    if (!RCDuoDumpMessage(ctx, sbControllerClass, "sharedInstance", NULL, 0,
+                          &shared, @"SBPrototypeController.sharedInstance")) {
+        return NO;
+    }
+    if (!shared) {
+        return RCDuoDumpFail(ctx, 218,
+            @"[SBPrototypeController sharedInstance] returned nil");
+    }
+    uint64_t rootSettings = 0;
+    if (!RCDuoDumpMessage(ctx, shared, "rootSettings", NULL, 0,
+                          &rootSettings, @"SBPrototypeController.rootSettings")) {
+        return NO;
+    }
+    if (!rootSettings) {
+        return RCDuoDumpFail(ctx, 219, @"rootSettings was nil");
+    }
+    RCDuoDumpLog(ctx,
+        @"[SB-DUMP] SBPrototypeController=%#llx sharedInstance=%#llx rootSettings=%#llx",
+        sbControllerClass, shared, rootSettings);
+
+    if (!RCDuoDumpObject(ctx, rootSettings, @"rootSettings", 0)) return NO;
+    if (progress) progress(1);
+
+    NSArray<NSString *> *keyNames = @[
+        @"appSwitcher", @"animationSettings", @"homeScreen", @"fluidSwitcher",
+    ];
+    uint64_t appSwitcher = 0;
+    for (NSString *key in keyNames) {
+        uint64_t keyAddress = RCDuoDumpWriteCString(ctx, key.UTF8String, NULL);
+        if (!keyAddress) return NO;
+        uint64_t value = RCDuoDumpValueForKeyPointer(
+            ctx, rootSettings, keyAddress,
+            [@"rootSettings." stringByAppendingString:key]);
+        if (RCDuoDumpHasError(ctx)) return NO;
+        if (value) {
+            if ([key isEqualToString:@"appSwitcher"]) appSwitcher = value;
+            if (!RCDuoDumpObject(ctx, value,
+                    [@"rootSettings." stringByAppendingString:key], 1)) {
+                return NO;
+            }
+        } else {
+            RCDuoDumpLog(ctx, @"[SB-DUMP] rootSettings.%@ = (not found)",
+                         key);
+        }
+    }
+    if (progress) progress(2);
+
+    if (appSwitcher) {
+        NSArray<NSString *> *nestedKeys = @[
+            @"animationSettings", @"fluidSwitcher", @"homeScreen",
+        ];
+        for (NSString *key in nestedKeys) {
+            uint64_t keyAddress = RCDuoDumpWriteCString(ctx, key.UTF8String,
+                                                        NULL);
+            if (!keyAddress) return NO;
+            uint64_t value = RCDuoDumpValueForKeyPointer(
+                ctx, appSwitcher, keyAddress,
+                [@"rootSettings.appSwitcher." stringByAppendingString:key]);
+            if (RCDuoDumpHasError(ctx)) return NO;
+            if (value) {
+                if (!RCDuoDumpObject(ctx, value,
+                        [@"rootSettings.appSwitcher."
+                         stringByAppendingString:key], 2)) return NO;
+            }
+        }
+    }
+    if (progress) progress(3);
+    RCDuoDumpLog(ctx, @"[SB-DUMP] dump complete");
+    return YES;
+}
+
 static BOOL RCDuoEnableNoPtrauthThreadState(
     uint64_t targetThread, uint64_t originalMachineFlagsWord,
     krw_log_block_t logger, NSError **error) {
@@ -2636,6 +3409,7 @@ static BOOL RCDuoEnableNoPtrauthThreadState(
 }
 
 static BOOL RCRunDuoRemoteCall(const RCDuoAnimSpeedOptions *animOptions,
+                               RCDuoRemoteAction action,
                                void (^progress)(NSInteger),
                                krw_log_block_t logger, NSError **error) {
     static const char *const requestedTargetName = "SpringBoard";
@@ -3288,10 +4062,17 @@ static BOOL RCRunDuoRemoteCall(const RCDuoAnimSpeedOptions *animOptions,
     BOOL actionPassed = NO;
     RCDuoThreadState phaseOriginalState = firstException.state;
     if (validReturnTrap && observedPID == springBoardPID) {
-        actionPassed = RCDuoApplyAnimationSpeed(
-            &pacSigner, targetThread, targetOriginalOptions,
-            exceptionPort, &returnException, &pendingActive,
-            animOptions, progress, logger, &operationError);
+        if (action == RCDuoRemoteActionDumpSpringBoardSettings) {
+            actionPassed = RCDuoDumpSpringBoardSettings(
+                &pacSigner, targetThread, targetOriginalOptions,
+                exceptionPort, &returnException, &pendingActive,
+                progress, logger, &operationError);
+        } else {
+            actionPassed = RCDuoApplyAnimationSpeed(
+                &pacSigner, targetThread, targetOriginalOptions,
+                exceptionPort, &returnException, &pendingActive,
+                animOptions, progress, logger, &operationError);
+        }
     } else if (!operationError) {
         operationError = RCError(46, [NSString stringWithFormat:
             @"remote getpid preflight returned %d, expected %d",
@@ -3384,12 +4165,16 @@ static BOOL RCRunDuoRemoteCall(const RCDuoAnimSpeedOptions *animOptions,
     if (!actionPassed) {
         if (!operationError) {
             operationError = RCError(167,
-                @"Duo RemoteCall animation settings failed");
+                action == RCDuoRemoteActionDumpSpringBoardSettings ?
+                    @"Duo RemoteCall SpringBoard settings dump failed" :
+                    @"Duo RemoteCall animation settings failed");
         }
         goto cleanup;
     }
     RCLog(logger,
-        @"RC DUO PASS function=animation-settings pid=%d thread=0x%016llx restore=state,fields,task-guard handler=retained replaceable_same_boot=1",
+        @"RC DUO PASS function=%@ pid=%d thread=0x%016llx restore=state,fields,task-guard handler=retained replaceable_same_boot=1",
+        action == RCDuoRemoteActionDumpSpringBoardSettings ?
+            @"springboard-settings-dump" : @"animation-settings",
         observedPID, targetThread);
     success = YES;
 
@@ -3564,5 +4349,12 @@ BOOL krw_duo_apply_animation_speed(
         .closeSpeed = closeSpeed,
         .syncHome = syncHome,
     };
-    return RCRunDuoRemoteCall(&options, progress, logger, error);
+    return RCRunDuoRemoteCall(&options, RCDuoRemoteActionAnimation,
+                              progress, logger, error);
+}
+
+BOOL krw_duo_dump_springboard_settings(
+    void (^progress)(NSInteger), krw_log_block_t logger, NSError **error) {
+    return RCRunDuoRemoteCall(NULL, RCDuoRemoteActionDumpSpringBoardSettings,
+                              progress, logger, error);
 }

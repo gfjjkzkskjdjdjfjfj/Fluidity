@@ -24,4 +24,14 @@ FOUNDATION_EXPORT BOOL krw_duo_apply_animation_speed(
     krw_log_block_t _Nullable logger,
     NSError **error);
 
+/// Connects to SpringBoard through the same read-only RemoteCall session
+/// machinery and dumps SBPrototypeController.sharedInstance.rootSettings
+/// and key child settings branches using the Objective-C runtime inside
+/// SpringBoard. No target writes are performed other than the temporary
+/// RemoteCall exception-state handshake, which is restored afterwards.
+FOUNDATION_EXPORT BOOL krw_duo_dump_springboard_settings(
+    void (^ _Nullable progress)(NSInteger stage),
+    krw_log_block_t _Nullable logger,
+    NSError **error);
+
 NS_ASSUME_NONNULL_END
